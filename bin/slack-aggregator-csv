@@ -2,19 +2,101 @@
 
 from __future__ import annotations
 
+import argparse
 import csv
-from datetime import datetime
 import json
+import os
 import pathlib
-from collections.abc import Iterator
-from typing import Any, Callable
+import tempfile
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from datetime import datetime, timezone
+from typing import Any
 
 
 class _CSVEmpty(int):
+    # COPY CSV treats a bare empty field as NULL and a quoted one as empty text.
     def __str__(self):
         return ""
 
 CSVEmpty = _CSVEmpty()
+
+Row = tuple[Any, ...]
+Parser = Callable[[pathlib.Path], Iterator[Row]]
+
+
+class ExportError(ValueError):
+    pass
+
+
+def read_records(
+    src_file: pathlib.Path,
+    *,
+    ids: Sequence[str],
+    allow_single: bool = False,
+) -> Iterator[tuple[int, dict[str, Any]]]:
+    try:
+        records = json.loads(src_file.read_text(encoding="utf-8-sig"))
+    except json.JSONDecodeError as exc:
+        raise ExportError(
+            f"{src_file}:{exc.lineno}:{exc.colno}: invalid JSON: {exc.msg}"
+        ) from exc
+    except UnicodeDecodeError as exc:
+        raise ExportError(f"{src_file}: expected UTF-8 JSON") from exc
+
+    if allow_single and isinstance(records, dict):
+        records = [records]
+    if not isinstance(records, list):
+        raise ExportError(f"{src_file}: expected a JSON array of records")
+
+    for number, record in enumerate(records, start=1):
+        if not isinstance(record, dict):
+            raise ExportError(f"{src_file}: record {number}: expected an object")
+        for key in ids:
+            value = record.get(key)
+            if not isinstance(value, str) or not value:
+                raise ExportError(
+                    f"{src_file}: record {number}: expected a nonempty string for {key}"
+                )
+        yield number, record
+
+
+def required_text(
+    src_file: pathlib.Path, number: int, record: dict[str, Any], key: str
+) -> str:
+    value = record.get(key)
+    if not isinstance(value, str):
+        raise ExportError(f"{src_file}: record {number}: expected a string for {key}")
+    return value
+
+
+def json_value(value: Any) -> str | None:
+    return None if value is None else json.dumps(value, ensure_ascii=False)
+
+
+def timestamp(
+    src_file: pathlib.Path,
+    number: int,
+    record: dict[str, Any],
+    key: str,
+    *,
+    milliseconds: bool = False,
+    zero_is_missing: bool = False,
+) -> datetime | None:
+    value = record.get(key)
+    if value is None:
+        return None
+    try:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise TypeError
+        if zero_is_missing and value == 0:
+            return None
+        # PostgreSQL columns are timestamp without time zone; write UTC consistently.
+        seconds = value / 1000 if milliseconds else value
+        return datetime.fromtimestamp(seconds, timezone.utc).replace(tzinfo=None)
+    except (TypeError, ValueError, OverflowError, OSError) as exc:
+        raise ExportError(
+            f"{src_file}: record {number}: invalid timestamp for {key}"
+        ) from exc
 
 
 def replace_none(value: tuple[Any, ...]) -> tuple[Any, ...]:
@@ -22,7 +104,6 @@ def replace_none(value: tuple[Any, ...]) -> tuple[Any, ...]:
 
 
 def parse_users(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
-    users = json.loads(src_file.read_text())
     mapping = {
         'user_id': ['id'],
         'name': ['name'],
@@ -45,22 +126,22 @@ def parse_users(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
         'who_can_share_contact_card': ['who_can_share_contact_card'],
         'misc': [],
     }
-    no_misc_keys = [v for val in mapping.values() for v in val]
-    no_misc_keys.append('profile')  # stores in profile table
+    no_misc_keys = {v for val in mapping.values() for v in val}
+    no_misc_keys.add('profile')  # stores in profile table
 
     yield tuple(mapping.keys())
 
-    for user in users:
+    for number, user in read_records(src_file, ids=('id',)):
         yield (
             user['id'],
-            user.get('name'),
-            user.get('real_name'),
+            required_text(src_file, number, user, 'name'),
+            required_text(src_file, number, user, 'real_name'),
             user.get('tz'),
             user.get('color'),
             user.get('is_bot'),
             user.get('deleted'),
             user.get('team_id'),
-            datetime.fromtimestamp(user.get('updated')) if user.get('updated') else None,
+            timestamp(src_file, number, user, 'updated'),
             user.get('is_admin'),
             user.get('is_owner'),
             user.get('tz_label'),
@@ -76,7 +157,6 @@ def parse_users(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
 
 
 def parse_profiles(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
-    users = json.loads(src_file.read_text())
     mapping = {
         'user_id': [],
         'image_24': ['image_24'],
@@ -109,12 +189,18 @@ def parse_profiles(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
         'title': ['title'],
         'misc': [],
     }
-    no_misc_keys = [v for val in mapping.values() for v in val]
+    no_misc_keys = {v for val in mapping.values() for v in val}
 
     yield tuple(mapping.keys())
 
-    for user in users:
-        profile = user['profile']
+    for number, user in read_records(src_file, ids=('id',)):
+        profile = user.get('profile')
+        if profile is None:
+            continue
+        if not isinstance(profile, dict):
+            raise ExportError(
+                f"{src_file}: record {number}: expected an object for profile"
+            )
         misc = {key: val for key, val in profile.items() if key not in no_misc_keys}
         yield (
             user['id'],
@@ -129,9 +215,9 @@ def parse_profiles(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
             profile.get('avatar_hash'),
             profile.get('display_name_normalized'),
             profile.get('display_name'),
-            profile.get('fields'),
+            json_value(profile.get('fields')),
             profile.get('first_name'),
-            datetime.fromtimestamp(profile.get('huddle_state_expiration_ts')) if profile.get('huddle_state_expiration_ts') else None,
+            timestamp(src_file, number, profile, 'huddle_state_expiration_ts', zero_is_missing=True),
             profile.get('huddle_state'),
             profile.get('is_custom_image'),
             profile.get('last_name'),
@@ -139,9 +225,9 @@ def parse_profiles(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
             profile.get('real_name_normalized'),
             profile.get('real_name'),
             profile.get('skype'),
-            json.dumps(profile.get('status_emoji_display_info'), ensure_ascii=False) if profile.get('status_emoji_display_info') else None,
+            json_value(profile.get('status_emoji_display_info')),
             profile.get('status_emoji'),
-            datetime.fromtimestamp(profile.get('status_expiration')) if profile.get('status_expiration') else None,
+            timestamp(src_file, number, profile, 'status_expiration', zero_is_missing=True),
             profile.get('status_text_canonical'),
             profile.get('status_text'),
             profile.get('team'),
@@ -151,7 +237,6 @@ def parse_profiles(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
 
 
 def parse_channels(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
-    channels = json.loads(src_file.read_text())
     mapping = {
         'channel_id': ['id'],
         'name': ['name'],
@@ -185,17 +270,17 @@ def parse_channels(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
         'updated': ['updated'],
         'misc': [],
     }
-    no_misc_keys = [v for val in mapping.values() for v in val]
+    no_misc_keys = {v for val in mapping.values() for v in val}
 
     yield tuple(mapping.keys())
 
-    for channel in channels:
+    for number, channel in read_records(src_file, ids=('id',)):
         misc = {key: val for key, val in channel.items() if key not in no_misc_keys}
         yield (
             channel['id'],
-            channel.get('name'),
+            required_text(src_file, number, channel, 'name'),
             channel.get('context_team_id'),
-            datetime.fromtimestamp(channel.get('created')) if channel.get('created') else None,
+            timestamp(src_file, number, channel, 'created'),
             channel.get('creator'),
             channel.get('is_archived'),
             channel.get('is_channel'),
@@ -212,22 +297,21 @@ def parse_channels(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
             channel.get('is_shared'),
             channel.get('name_normalized'),
             channel.get('num_members'),
-            json.dumps(channel.get('parent_conversation'), ensure_ascii=False) if channel.get('parent_conversation') else None,
-            json.dumps(channel.get('pending_connected_team_ids'), ensure_ascii=False) if channel.get('pending_connected_team_ids') else None,
-            json.dumps(channel.get('pending_shared'), ensure_ascii=False) if channel.get('pending_shared') else None,
-            json.dumps(channel.get('previous_names'), ensure_ascii=False) if channel.get('previous_names') else None,
-            json.dumps(channel.get('properties'), ensure_ascii=False) if channel.get('properties') else None,
-            json.dumps(channel.get('purpose'), ensure_ascii=False) if channel.get('purpose') else None,
-            json.dumps(channel.get('shared_team_ids'), ensure_ascii=False) if channel.get('shared_team_ids') else None,
-            json.dumps(channel.get('topic'), ensure_ascii=False) if channel.get('topic') else None,
+            json_value(channel.get('parent_conversation')),
+            json_value(channel.get('pending_connected_team_ids')),
+            json_value(channel.get('pending_shared')),
+            json_value(channel.get('previous_names')),
+            json_value(channel.get('properties')),
+            json_value(channel.get('purpose')),
+            json_value(channel.get('shared_team_ids')),
+            json_value(channel.get('topic')),
             channel.get('unlinked'),
-            datetime.fromtimestamp(channel.get('updated') / 1000) if channel.get('updated') else None,
+            timestamp(src_file, number, channel, 'updated', milliseconds=True),
             json.dumps(misc, ensure_ascii=False) if misc else None,
         )
 
 
 def parse_messages(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
-    messages: list[dict[str, Any]] = json.loads(src_file.read_text())
     mapping = {
         'channel_id': [],
         'ts': ['ts'],
@@ -255,32 +339,37 @@ def parse_messages(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
         'upload_reply_to': ['upload_reply_to'],
         'misc': [],
     }
-    no_misc_keys = [v for val in mapping.values() for v in val]
+    no_misc_keys = {v for val in mapping.values() for v in val}
 
     yield tuple(mapping.keys())
 
-    for message in messages:
+    for number, message in read_records(src_file, ids=('ts',), allow_single=True):
+        content = message.get('text')
+        if content is not None and not isinstance(content, str):
+            raise ExportError(
+                f"{src_file}: record {number}: expected a string for text"
+            )
         misc = {key: val for key, val in message.items() if key not in no_misc_keys}
         yield (
             src_file.parent.name,
             message['ts'],
             message.get('user') or message.get('bot_id') or 'unknown',
-            message['text'].replace(r'\.', r'\\.'),
-            json.dumps(message.get('attachments'), ensure_ascii=False) if message.get('attachments') else None,
-            json.dumps(message.get('blocks'), ensure_ascii=False) if message.get('blocks') else None,
-            json.dumps(message.get('edited'), ensure_ascii=False) if message.get('edited') else None,
-            json.dumps(message.get('file'), ensure_ascii=False) if message.get('file') else None,
-            json.dumps(message.get('files'), ensure_ascii=False) if message.get('files') else None,
+            content if content is not None else '',
+            json_value(message.get('attachments')),
+            json_value(message.get('blocks')),
+            json_value(message.get('edited')),
+            json_value(message.get('file')),
+            json_value(message.get('files')),
             message.get('hidden'),
-            json.dumps(message.get('icons'), ensure_ascii=False) if message.get('icons') else None,
+            json_value(message.get('icons')),
             message.get('is_locked'),
-            json.dumps(message.get('pinned_info'), ensure_ascii=False) if message.get('pinned_info') else None,
-            json.dumps(message.get('reactions'), ensure_ascii=False) if message.get('reactions') else None,
+            json_value(message.get('pinned_info')),
+            json_value(message.get('reactions')),
             message.get('reply_count'),
-            json.dumps(message.get('reply_users'), ensure_ascii=False) if message.get('reply_users') else None,
+            json_value(message.get('reply_users')),
             message.get('reply_users_count'),
-            json.dumps(message.get('root'), ensure_ascii=False) if message.get('root') else None,
-            json.dumps(message.get('saved'), ensure_ascii=False) if message.get('saved') else None,
+            json_value(message.get('root')),
+            json_value(message.get('saved')),
             message.get('subscribed'),
             message.get('subtype'),
             message.get('thread_ts'),
@@ -290,56 +379,104 @@ def parse_messages(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
         )
 
 
-def write_csv(parser: Callable[..., Any], src_file: pathlib.Path, dest_file: pathlib.Path) -> None:
-    with dest_file.open('w') as f:
-        writer = csv.writer(f, quoting=csv.QUOTE_NONNUMERIC)
-        iter = parser(src_file)
-        writer.writerow(next(iter))
-        for row in iter:
-            writer.writerow(replace_none(row))
+def write_rows(rows: Iterable[Row], dest_file: pathlib.Path | None) -> None:
+    path = dest_file if dest_file is not None else pathlib.Path(os.devnull)
+    with path.open('w', encoding='utf-8', newline='') as output:
+        writer = csv.writer(output, quoting=csv.QUOTE_NONNUMERIC)
+        writer.writerows(replace_none(row) for row in rows)
 
 
-def write_dir_csv(parser: Callable[..., Any], src_dir: pathlib.Path, dest_file: pathlib.Path) -> None:
-    is_write_header = False
-
-    with dest_file.open('w') as f:
-        writer = csv.writer(f, quoting=csv.QUOTE_NONNUMERIC)
-        for file in src_dir.iterdir():
-            if not file.is_file():
-                continue
-
-            iter = parser(file)
-
-            if is_write_header:
-                _ = next(iter)
-            else:
-                writer.writerow(next(iter))
-                is_write_header = True
-
-            for row in iter:
-                writer.writerow(replace_none(row))
+def write_csv(
+    parser: Parser, src_file: pathlib.Path, dest_file: pathlib.Path | None
+) -> None:
+    write_rows(parser(src_file), dest_file)
 
 
-def main():
-    read_dir = pathlib.Path('slack-aggregator/log')
-    write_dir = pathlib.Path('slack-aggregator-csv')
-    write_dir.mkdir(parents=True, exist_ok=True)
+def json_files(src_dir: pathlib.Path) -> list[pathlib.Path]:
+    return sorted(
+        path for path in src_dir.iterdir()
+        if path.is_file() and path.suffix.lower() == '.json'
+    )
 
-    write_csv(parse_users, read_dir / 'users.json', write_dir / 'user.csv')
-    write_csv(parse_profiles, read_dir / 'users.json', write_dir / 'profile.csv')
-    write_csv(parse_channels, read_dir / 'channels.json', write_dir / 'channel.csv')
 
-    (write_dir / 'message').mkdir(parents=True, exist_ok=True)
+def directory_rows(parser: Parser, files: Sequence[pathlib.Path]) -> Iterator[Row]:
+    for number, path in enumerate(files):
+        rows = parser(path)
+        if number:
+            next(rows)
+        yield from rows
 
-    for channel_dir in (read_dir / 'messages').glob('*'):
-        if not channel_dir.is_dir():
+
+def write_dir_csv(
+    parser: Parser, src_dir: pathlib.Path, dest_file: pathlib.Path | None
+) -> None:
+    write_rows(directory_rows(parser, json_files(src_dir)), dest_file)
+
+
+def convert_export(read_dir: pathlib.Path, stage_dir: pathlib.Path | None) -> None:
+    def target(relative_path: str) -> pathlib.Path | None:
+        return stage_dir / relative_path if stage_dir is not None else None
+
+    users = read_dir / 'users.json'
+    write_csv(parse_users, users, target('user.csv'))
+    write_csv(parse_profiles, users, target('profile.csv'))
+    write_csv(parse_channels, read_dir / 'channels.json', target('channel.csv'))
+
+    if stage_dir is not None:
+        (stage_dir / 'message').mkdir()
+
+    try:
+        channels = sorted((read_dir / 'messages').iterdir())
+    except FileNotFoundError:
+        return
+    for channel in channels:
+        if not channel.is_dir():
             continue
+        files = json_files(channel)
+        if files:
+            write_rows(
+                directory_rows(parse_messages, files),
+                target(f'message/{channel.name}.csv'),
+            )
 
-        print('.', end='', flush=True)  # progress indicator
-        write_dir_csv(parse_messages, channel_dir, write_dir / 'message' / f'{channel_dir.name}.csv')
 
-    print()  # end progress indicator
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Convert a Slack export collected by slack-aggregator to PostgreSQL CSV."
+    )
+    parser.add_argument(
+        '--input-dir', type=pathlib.Path, default=pathlib.Path('slack-aggregator/log'),
+        help='export log directory (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--output-dir', type=pathlib.Path, default=pathlib.Path('slack-aggregator-csv'),
+        help='destination for CSV files (default: %(default)s)',
+    )
+    parser.add_argument(
+        '--dry-run', action='store_true',
+        help='validate and serialize the export without creating or changing CSV files',
+    )
+    args = parser.parse_args(argv)
+    try:
+        if args.dry_run:
+            convert_export(args.input_dir, None)
+            print('Export is valid; no CSV files written.')
+        else:
+            args.output_dir.mkdir(parents=True, exist_ok=True)
+            # Finish parsing the whole export before replacing any existing CSVs.
+            with tempfile.TemporaryDirectory(
+                prefix='.convert-', dir=args.output_dir
+            ) as tmp:
+                staged = pathlib.Path(tmp)
+                convert_export(args.input_dir, staged)
+                (args.output_dir / 'message').mkdir(exist_ok=True)
+                for path in sorted(staged.rglob('*.csv')):
+                    path.replace(args.output_dir / path.relative_to(staged))
+            print(f'CSV files written to {args.output_dir}')
+    except (ExportError, OSError, UnicodeError) as exc:
+        parser.exit(1, f'{parser.prog}: {exc}\n')
+    return 0
 
 
 if __name__ == '__main__':
-    main()
+    raise SystemExit(main())

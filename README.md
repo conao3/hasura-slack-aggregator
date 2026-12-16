@@ -38,7 +38,35 @@ ln -s /path/to/slack-aggregator slack-aggregator
 ./bin/slack-aggregator-csv
 ```
 
-This generates CSV files in `slack-aggregator-csv/`.
+This reads `users.json` and `channels.json` from `slack-aggregator/log/` and
+writes `user.csv`, `profile.csv`, `channel.csv`, and one
+`message/<channel-id>.csv` per channel with JSON files. The optional
+`messages/<channel-id>/` folders are read in filename order. Day files may
+contain a JSON array of messages or a single object from older collectors.
+
+Pass paths explicitly to convert a different export or keep conversions separate:
+
+```bash
+./bin/slack-aggregator-csv --input-dir /path/to/collector/log --output-dir ./import-csv
+```
+
+If you choose a different output directory, update the CSV paths in the psql
+commands below (including in `sql/010_load_files.sql`). An existing output
+directory is not cleaned: use a fresh destination if channels were removed from
+the source.
+
+To check the input and CSV serialization without writing any output files:
+
+```bash
+./bin/slack-aggregator-csv --input-dir /path/to/collector/log --dry-run
+```
+
+Input must be UTF-8 JSON. The converter preserves message text and structured
+fields, writes date/time columns in UTC, and reports malformed input with the
+file and record or line number. Missing profiles do not produce profile rows;
+missing message text becomes an empty string. The converter finishes parsing
+before replacing any existing CSVs. A dry run does not check database
+constraints or load anything into PostgreSQL.
 
 ### 3. Create Database Tables
 
@@ -103,6 +131,17 @@ The default configuration uses the following credentials:
 | Hasura | 8080 | No admin secret (dev mode) |
 
 For production deployments, update `compose.yml` to set `HASURA_GRAPHQL_ADMIN_SECRET` and change database credentials.
+
+## Offline Tests
+
+The converter and its tests use only the Python standard library. Run:
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+The tests exercise the executable against synthetic exports. They do not
+require Slack, Hasura, PostgreSQL, or Docker.
 
 ## License
 
