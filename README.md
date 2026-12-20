@@ -1,4 +1,4 @@
-# Hasura Slack Aggregator
+# hasura-slack-aggregator
 
 A tool for importing Slack workspace export data into PostgreSQL, with a Hasura GraphQL API for flexible querying.
 
