@@ -17,7 +17,8 @@ This project provides infrastructure to:
 - Docker and Docker Compose
 - Python 3.11+
 - [slack-aggregator](https://github.com/kuuote/slack-aggregator) for collecting Slack data
-- Hasura CLI (for console access)
+- psql (version 18 or later, or a server-side load, for messages; see [Load the Data](#4-load-the-data))
+- Hasura CLI (for applying metadata and console access)
 
 ## Quick Start
 
@@ -63,7 +64,10 @@ To check the input and CSV serialization without writing any output files:
 
 Input must be UTF-8 JSON. The converter preserves message text and structured
 fields, writes date/time columns in UTC, and reports malformed input with the
-file and record or line number. Missing profiles do not produce profile rows;
+file and record or line number. Values that PostgreSQL cannot store (NUL
+characters, unpaired surrogates, non-finite numbers) and objects or arrays in
+scalar columns are also errors. A user without a top-level `real_name` takes it
+from the profile. Missing profiles do not produce profile rows;
 missing message text becomes an empty string. The converter finishes parsing
 before replacing any existing CSVs. A dry run does not check database
 constraints or load anything into PostgreSQL.
@@ -93,7 +97,7 @@ For master data (users, channels, profiles):
 For messages (split across multiple files), generate the load script:
 
 ```bash
-ls -1 slack-aggregator-csv/message/* | perl -nle 'print "\\copy all_message from '"'"'" . $_ . "'"'"' csv header;"' > load_message.sql
+ls -1 slack-aggregator-csv/message/*.csv | perl -nle 'print "\\copy all_message from '"'"'" . $_ . "'"'"' csv header;"' > load_message.sql
 ```
 
 Then load in psql:
@@ -102,7 +106,23 @@ Then load in psql:
 \i load_message.sql
 ```
 
+Use psql 18 or later for this step. Older versions of `\copy` treat a line
+containing only `\.` inside a message as the end of the file and abort the load.
+With an older psql, run the load on the server instead, which accepts such
+messages:
+
+```bash
+docker compose cp slack-aggregator-csv/message postgres:/tmp/message
+ls -1 slack-aggregator-csv/message/*.csv | perl -nle 's{.*/}{}; print "copy all_message from '"'"'/tmp/message/" . $_ . "'"'"' csv header;"' > load_message.sql
+```
+
 ### 5. Access the GraphQL API
+
+Track the tables and relationships defined in `metadata/`:
+
+```bash
+hasura metadata apply
+```
 
 Open the Hasura console:
 
@@ -130,6 +150,9 @@ The default configuration uses the following credentials:
 | PostgreSQL | 15432 | postgres / postgrespassword |
 | Hasura | 8080 | No admin secret (dev mode) |
 
+The published ports accept connections on every host interface, so run the
+default configuration only on a trusted network.
+
 For production deployments, update `compose.yml` to set `HASURA_GRAPHQL_ADMIN_SECRET` and change database credentials.
 
 ## Offline Tests
@@ -145,4 +168,4 @@ require Slack, Hasura, PostgreSQL, or Docker.
 
 ## License
 
-MIT
+Apache License 2.0. See [LICENSE](LICENSE).

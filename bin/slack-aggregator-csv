@@ -1,14 +1,15 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+import math
 import os
 import pathlib
 import tempfile
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
 from typing import Any
 
@@ -42,6 +43,9 @@ def read_records(
         ) from exc
     except UnicodeDecodeError as exc:
         raise ExportError(f"{src_file}: expected UTF-8 JSON") from exc
+    except (ValueError, RecursionError) as exc:
+        # Valid JSON can still exceed the interpreter's integer or nesting limits.
+        raise ExportError(f"{src_file}: unsupported JSON: {exc}") from exc
 
     if allow_single and isinstance(records, dict):
         records = [records]
@@ -57,7 +61,45 @@ def read_records(
                 raise ExportError(
                     f"{src_file}: record {number}: expected a nonempty string for {key}"
                 )
+        check_storable(src_file, number, record)
         yield number, record
+
+
+def check_storable(
+    src_file: pathlib.Path, number: int, record: dict[str, Any]
+) -> None:
+    """Reject values that PostgreSQL text and jsonb columns cannot hold."""
+    pending = [(key, item) for key, value in record.items() for item in (key, value)]
+    while pending:
+        key, value = pending.pop()
+        if isinstance(value, dict):
+            pending.extend((key, name) for name in value)
+            pending.extend((key, item) for item in value.values())
+            continue
+        if isinstance(value, list):
+            pending.extend((key, item) for item in value)
+            continue
+        if isinstance(value, float) and not math.isfinite(value):
+            problem = 'non-finite number'
+        elif isinstance(value, str) and '\0' in value:
+            problem = 'NUL character'
+        elif isinstance(value, str) and any('\ud800' <= c <= '\udfff' for c in value):
+            problem = 'unpaired surrogate'
+        else:
+            continue
+        raise ExportError(f"{src_file}: record {number}: {problem} in {key!a}")
+
+
+def scalar_row(
+    src_file: pathlib.Path, number: int, columns: Mapping[str, Any], row: Row
+) -> Row:
+    """Reject containers in scalar columns; JSON columns are already serialized."""
+    for column, value in zip(columns, row, strict=True):
+        if isinstance(value, (dict, list)):
+            raise ExportError(
+                f"{src_file}: record {number}: expected a scalar for {column}"
+            )
+    return row
 
 
 def required_text(
@@ -132,10 +174,17 @@ def parse_users(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
     yield tuple(mapping.keys())
 
     for number, user in read_records(src_file, ids=('id',)):
-        yield (
+        profile = user.get('profile')
+        # Slack omits the top-level real_name for some users, such as deactivated ones.
+        named = (
+            profile
+            if user.get('real_name') is None and isinstance(profile, dict)
+            else user
+        )
+        yield scalar_row(src_file, number, mapping, (
             user['id'],
             required_text(src_file, number, user, 'name'),
-            required_text(src_file, number, user, 'real_name'),
+            required_text(src_file, number, named, 'real_name'),
             user.get('tz'),
             user.get('color'),
             user.get('is_bot'),
@@ -153,7 +202,7 @@ def parse_users(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
             user.get('is_ultra_restricted'),
             user.get('who_can_share_contact_card'),
             json.dumps({key: val for key, val in user.items() if key not in no_misc_keys}, ensure_ascii=False),
-        )
+        ))
 
 
 def parse_profiles(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
@@ -202,7 +251,7 @@ def parse_profiles(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
                 f"{src_file}: record {number}: expected an object for profile"
             )
         misc = {key: val for key, val in profile.items() if key not in no_misc_keys}
-        yield (
+        yield scalar_row(src_file, number, mapping, (
             user['id'],
             profile.get('image_24'),
             profile.get('image_32'),
@@ -233,7 +282,7 @@ def parse_profiles(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
             profile.get('team'),
             profile.get('title'),
             json.dumps(misc, ensure_ascii=False) if misc else None,
-        )
+        ))
 
 
 def parse_channels(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
@@ -276,7 +325,7 @@ def parse_channels(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
 
     for number, channel in read_records(src_file, ids=('id',)):
         misc = {key: val for key, val in channel.items() if key not in no_misc_keys}
-        yield (
+        yield scalar_row(src_file, number, mapping, (
             channel['id'],
             required_text(src_file, number, channel, 'name'),
             channel.get('context_team_id'),
@@ -308,7 +357,7 @@ def parse_channels(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
             channel.get('unlinked'),
             timestamp(src_file, number, channel, 'updated', milliseconds=True),
             json.dumps(misc, ensure_ascii=False) if misc else None,
-        )
+        ))
 
 
 def parse_messages(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
@@ -350,7 +399,7 @@ def parse_messages(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
                 f"{src_file}: record {number}: expected a string for text"
             )
         misc = {key: val for key, val in message.items() if key not in no_misc_keys}
-        yield (
+        yield scalar_row(src_file, number, mapping, (
             src_file.parent.name,
             message['ts'],
             message.get('user') or message.get('bot_id') or 'unknown',
@@ -376,7 +425,7 @@ def parse_messages(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
             message.get('upload'),
             message.get('upload_reply_to'),
             json.dumps(misc, ensure_ascii=False) if misc else None,
-        )
+        ))
 
 
 def write_rows(rows: Iterable[Row], dest_file: pathlib.Path | None) -> None:
@@ -473,7 +522,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for path in sorted(staged.rglob('*.csv')):
                     path.replace(args.output_dir / path.relative_to(staged))
             print(f'CSV files written to {args.output_dir}')
-    except (ExportError, OSError, UnicodeError) as exc:
+    except (ExportError, OSError, UnicodeError, RecursionError) as exc:
         parser.exit(1, f'{parser.prog}: {exc}\n')
     return 0
 

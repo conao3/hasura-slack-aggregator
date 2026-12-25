@@ -1,2 +1,4 @@
 slack-aggregator
 slack-aggregator-csv
+load_message.sql
+__pycache__/

@@ -130,7 +130,7 @@ class ConverterTest(unittest.TestCase):
         }
         for table, relative in paths.items():
             with self.subTest(table=table):
-                match = re.search(rf"create table {table} \((.*?)\n\);", ddl, re.S)
+                match = re.search(rf"create table {table} \((.*?)\n\);", ddl, re.DOTALL)
                 self.assertIsNotNone(match)
                 columns = [
                     line.split()[0]
@@ -254,6 +254,65 @@ class ConverterTest(unittest.TestCase):
     def test_invalid_utf8_has_a_file_diagnostic(self):
         (self.export / "users.json").write_bytes(b"[\xff]")
         self.assert_failure("users.json: expected UTF-8 JSON")
+
+    def test_unstorable_values_are_reported_with_context(self):
+        path = self.channel / "bad.json"
+        cases = [
+            ('{"ts": "3", "text": "a\\u0000b"}', "NUL character in 'text'"),
+            ('{"ts": "3", "extra": [{"a\\u0000": 1}]}', "NUL character in 'extra'"),
+            ('{"ts": "3", "a\\u0000": 1}', "NUL character in 'a\\x00'"),
+            ('{"ts": "3", "text": "\\ud83d"}', "unpaired surrogate in 'text'"),
+            ('{"ts": "3", "saved": {"n": NaN}}', "non-finite number in 'saved'"),
+            ('{"ts": "3", "saved": 1e999}', "non-finite number in 'saved'"),
+        ]
+        for record, message in cases:
+            with self.subTest(record=record):
+                path.write_text(f"[{record}]", encoding="utf-8")
+                self.assert_failure(f"bad.json: record 1: {message}")
+
+    def test_escaped_text_that_resembles_unstorable_values_is_kept(self):
+        text = "\\u0000 \\ud83d NaN \U0001f600"
+        write_json(self.channel / "2026-01-03.json", [{"ts": "3", "text": text, "extra": text}])
+        self.assert_success()
+        row = csv_records(self.out / "message" / "C_SAMPLE.csv")[-1]
+        self.assertEqual(row["text"], text)
+        self.assertEqual(json.loads(row["misc"]), {"extra": text})
+
+    def test_json_beyond_interpreter_limits_has_a_file_diagnostic(self):
+        path = self.channel / "bad.json"
+        depth = 200_000
+        for value in ("1" * 5000, "[" * depth + "]" * depth):
+            with self.subTest(prefix=value[:1]):
+                path.write_text(f'[{{"ts": "3", "extra": {value}}}]', encoding="utf-8")
+                self.assert_failure("bad.json")
+
+    def test_containers_in_scalar_columns_are_rejected(self):
+        user = {"id": "U", "name": "user", "real_name": "Person"}
+        cases = [
+            ("users.json", {**user, "tz": {"a": 1}}, "tz"),
+            ("users.json", {**user, "profile": {"title": ["x"]}}, "title"),
+            ("channels.json", {"id": "C", "name": "c", "num_members": [1]}, "num_members"),
+            ("messages/C_SAMPLE/bad.json", {"ts": "3", "user": {"id": "U"}}, "user_id"),
+        ]
+        for relative, record, column in cases:
+            with self.subTest(column=column):
+                path = self.export / relative
+                previous = path.read_bytes() if path.exists() else b"[]"
+                write_json(path, [record])
+                self.assert_failure(f"{path.name}: record 1: expected a scalar for {column}")
+                path.write_bytes(previous)
+
+    def test_real_name_falls_back_to_profile(self):
+        write_json(
+            self.export / "users.json",
+            [
+                {"id": "U1", "name": "gone", "profile": {"real_name": "Former Member"}},
+                {"id": "U2", "name": "both", "real_name": "Top", "profile": {"real_name": "Nested"}},
+            ],
+        )
+        self.assert_success()
+        names = [row["real_name"] for row in csv_records(self.out / "user.csv")]
+        self.assertEqual(names, ["Former Member", "Top"])
 
     def test_help_exposes_both_opt_in_features(self):
         help_text = self.assert_success("--help").stdout
