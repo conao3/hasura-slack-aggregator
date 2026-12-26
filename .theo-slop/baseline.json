@@ -1,0 +1,35 @@
+{
+  "base": "79adde569a14121d68f54f0611f48a0839cfa9d3",
+  "environment": "Codex Cloud VM",
+  "python": "3.12.14",
+  "command": "PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -v",
+  "wall_seconds": [
+    2.858614,
+    2.113598,
+    2.008267,
+    2.311731,
+    2.103322,
+    2.223923,
+    2.18815,
+    2.209761,
+    1.943575,
+    1.833679
+  ],
+  "median_seconds": 2.150874,
+  "runs": 10,
+  "tests_per_run": 18,
+  "exit_codes": [
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0
+  ],
+  "failures": 0,
+  "flakes_observed": 0
+}
