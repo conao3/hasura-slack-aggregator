@@ -302,6 +302,19 @@ class ConverterTest(unittest.TestCase):
                 self.assert_failure(f"{path.name}: record 1: expected a scalar for {column}")
                 path.write_bytes(previous)
 
+    def test_empty_author_containers_are_rejected_before_fallback(self):
+        day = self.channel / "bad.json"
+        error = "bad.json: record 1: expected a scalar for user_id"
+        write_json(day, {"ts": "3", "user": [], "bot_id": "B"})
+        self.assert_failure(error, "--dry-run")
+
+        self.out.mkdir()
+        existing = self.out / "user.csv"
+        existing.write_bytes(b"previous")
+        write_json(day, [{"ts": "3", "bot_id": {}}])
+        self.assert_failure(error)
+        self.assertEqual(existing.read_bytes(), b"previous")
+
     def test_real_name_falls_back_to_profile(self):
         write_json(
             self.export / "users.json",

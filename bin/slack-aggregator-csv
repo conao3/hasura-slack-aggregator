@@ -8,6 +8,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import tempfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ class _CSVEmpty(int):
         return ""
 
 CSVEmpty = _CSVEmpty()
+_SURROGATE = re.compile(r'[\ud800-\udfff]')
 
 Row = tuple[Any, ...]
 Parser = Callable[[pathlib.Path], Iterator[Row]]
@@ -83,7 +85,7 @@ def check_storable(
             problem = 'non-finite number'
         elif isinstance(value, str) and '\0' in value:
             problem = 'NUL character'
-        elif isinstance(value, str) and any('\ud800' <= c <= '\udfff' for c in value):
+        elif isinstance(value, str) and _SURROGATE.search(value):
             problem = 'unpaired surrogate'
         else:
             continue
@@ -393,6 +395,11 @@ def parse_messages(src_file: pathlib.Path) -> Iterator[tuple[Any, ...]]:
     yield tuple(mapping.keys())
 
     for number, message in read_records(src_file, ids=('ts',), allow_single=True):
+        for key in mapping['user_id']:
+            if isinstance(message.get(key), (dict, list)):
+                raise ExportError(
+                    f"{src_file}: record {number}: expected a scalar for user_id"
+                )
         content = message.get('text')
         if content is not None and not isinstance(content, str):
             raise ExportError(
@@ -454,12 +461,6 @@ def directory_rows(parser: Parser, files: Sequence[pathlib.Path]) -> Iterator[Ro
         if number:
             next(rows)
         yield from rows
-
-
-def write_dir_csv(
-    parser: Parser, src_dir: pathlib.Path, dest_file: pathlib.Path | None
-) -> None:
-    write_rows(directory_rows(parser, json_files(src_dir)), dest_file)
 
 
 def convert_export(read_dir: pathlib.Path, stage_dir: pathlib.Path | None) -> None:
