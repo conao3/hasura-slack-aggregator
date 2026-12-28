@@ -1,6 +1,6 @@
 # hasura-slack-aggregator
 
-[./blob/hasura.png]
+![Hasura](./blob/hasura.png)
 
 Slack workspace exports produced by `kuuote/slack-aggregator` are stored as nested JSON files, making ad-hoc filtering across channels, users, and message threads slow and awkward. `hasura-slack-aggregator` converts those JSON exports into normalized CSV tables, loads them into PostgreSQL, and exposes the archive through a Hasura GraphQL API via Docker Compose.
 
